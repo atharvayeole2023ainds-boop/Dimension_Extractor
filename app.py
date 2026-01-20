@@ -255,44 +255,52 @@ Output ONLY this JSON structure:
         return (prompt_tok * 0.075 + resp_tok * 0.30) / 1_000_000 
  
     def extract(self, image_bytes: bytes) -> ExtractionResult: 
-        try: 
-            image_part = {"mime_type": "image/png", "data": image_bytes} 
-            response = self.model.generate_content([self._get_cad_prompt(), image_part]) 
-             
-            # Usage stats 
-            usage = response.usage_metadata 
-            p_tok = getattr(usage, 'prompt_token_count', 0) 
-            r_tok = getattr(usage, 'candidates_token_count', 0) 
-             
-            # Parse response 
+        for attempt in range(GeminiConfig.API_RETRY_ATTEMPTS):
             try: 
-                data = json.loads(response.text) 
-                raw_dims = data if isinstance(data, list) else data.get("dimensions", []) 
-            except: 
-                text = response.text.replace('```json', '').replace('```', '').strip() 
-                data = json.loads(text) 
-                raw_dims = data if isinstance(data, list) else data.get("dimensions", []) 
-             
-            dimensions = [DimensionData(**d) for d in raw_dims] 
-             
-            return ExtractionResult( 
-                success=True, 
-                dimensions=dimensions, 
-                processing_time=0,  # Updated by caller 
-                token_usage={"prompt": p_tok, "response": r_tok}, 
-                cost_estimate=self._estimate_cost(p_tok, r_tok), 
-                heuristics_passed=0 
-            ) 
-        except Exception as e: 
-            return ExtractionResult( 
-                success=False, 
-                dimensions=[], 
-                processing_time=0, 
-                token_usage={}, 
-                cost_estimate=0.0, 
-                heuristics_passed=0, 
-                error_message=str(e) 
-            ) 
+                image_part = {"mime_type": "image/png", "data": image_bytes} 
+                response = self.model.generate_content([self._get_cad_prompt(), image_part]) 
+                 
+                # Usage stats 
+                usage = response.usage_metadata 
+                p_tok = getattr(usage, 'prompt_token_count', 0) 
+                r_tok = getattr(usage, 'candidates_token_count', 0) 
+                 
+                # Parse response 
+                try: 
+                    data = json.loads(response.text) 
+                    raw_dims = data if isinstance(data, list) else data.get("dimensions", []) 
+                except: 
+                    text = response.text.replace('```json', '').replace('```', '').strip() 
+                    data = json.loads(text) 
+                    raw_dims = data if isinstance(data, list) else data.get("dimensions", []) 
+                 
+                dimensions = [DimensionData(**d) for d in raw_dims] 
+                 
+                return ExtractionResult( 
+                    success=True, 
+                    dimensions=dimensions, 
+                    processing_time=0,  # Updated by caller 
+                    token_usage={"prompt": p_tok, "response": r_tok}, 
+                    cost_estimate=self._estimate_cost(p_tok, r_tok), 
+                    heuristics_passed=0 
+                ) 
+            except Exception as e: 
+                error_str = str(e)
+                if "429" in error_str or "quota" in error_str.lower():
+                    if attempt < GeminiConfig.API_RETRY_ATTEMPTS - 1:
+                        wait_time = GeminiConfig.API_RETRY_DELAY * (2 ** attempt)
+                        time.sleep(wait_time)
+                        continue
+                
+                return ExtractionResult( 
+                    success=False, 
+                    dimensions=[], 
+                    processing_time=0, 
+                    token_usage={}, 
+                    cost_estimate=0.0, 
+                    heuristics_passed=0, 
+                    error_message=str(e) 
+                ) 
  
 # ==================== MAIN PROCESSOR ==================== 
  
@@ -423,7 +431,10 @@ def main():
                         else:
                             st.info("No dimensions detected.")
                     else: 
-                        st.error(f"❌ {r.error_message}") 
+                        if "429" in r.error_message:
+                            st.error("⚠️ Quota Exceeded (429). Please wait a minute or switch to a different model (like Gemini 1.5 Flash).")
+                        else:
+                            st.error(f"❌ {r.error_message}") 
     else: 
         # Batch mode implementation
         files = st.file_uploader("Batch upload", accept_multiple_files=True, type=['png','jpg','jpeg','tiff']) 
@@ -435,9 +446,14 @@ def main():
                 status_text = st.empty() 
                  
                 # Using a smaller pool size for stability in Streamlit Cloud or local
-                with ThreadPoolExecutor(max_workers=3) as executor: 
-                    # We pass the content directly to avoid keeping file handles open
-                    future_to_file = {executor.submit(processor.process_single, f.getvalue(), deskew, denoise): f.name for f in files} 
+                with ThreadPoolExecutor(max_workers=2) as executor: 
+                    futures = []
+                    for f in files:
+                        futures.append(executor.submit(processor.process_single, f.getvalue(), deskew, denoise))
+                        # Small delay between submissions to respect RPM
+                        time.sleep(1.0)
+                    
+                    future_to_file = {futures[i]: files[i].name for i in range(len(files))}
                      
                     for i, future in enumerate(as_completed(future_to_file)): 
                         filename = future_to_file[future] 
@@ -463,7 +479,7 @@ def main():
                         "CAD Pass": res.heuristics_passed, 
                         "Time (s)": round(res.processing_time, 2), 
                         "Cost ($)": f"{res.cost_estimate:.5f}", 
-                        "Error": res.error_message if not res.success else "" 
+                        "Error": "Quota Exceeded (429)" if res.error_message and "429" in res.error_message else (res.error_message if not res.success else "") 
                     }) 
                  
                 st.subheader("Batch Summary")
